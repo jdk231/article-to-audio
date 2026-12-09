@@ -1,11 +1,11 @@
 services:
   article-to-audio:
-    build: .
+    image: ghcr.io/jdk231/article-to-audio:latest
     container_name: article-to-audio
     restart: unless-stopped
-    # Matches Unraid's default nobody:users ownership so Audiobookshelf & SMB can read/manage files cleanly
-    user: "99:100"
     environment:
+      - PUID=99
+      - PGID=100
       - TZ=America/Chicago
       # Point to your existing Speaches container (Unraid LAN IP + Speaches port, usually 8000)
       - SPEACHES_URL=http://192.168.1.100:8000
@@ -16,7 +16,7 @@ services:
       # - ABS_API_TOKEN=your_audiobookshelf_api_token
       # - ABS_LIBRARY_ID=your_podcast_library_id
     volumes:
-      # Folder containing feeds.yaml and optional urls.txt
+      # Auto-creates starter feeds.yaml and urls.txt on first boot
       - /mnt/user/appdata/article-to-audio/config:/config
       # Persistent SQLite database tracking already-converted posts
       - /mnt/user/appdata/article-to-audio/data:/data

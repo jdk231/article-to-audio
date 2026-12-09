@@ -44,36 +44,23 @@ curl http://<UNRAID_IP>:8000/v1/audio/speech \
 
 ---
 
-## 2. Deploy on Unraid
+## 2. Deploy on Unraid (Docker Compose Manager)
 
-1. Clone this private repo onto Unraid via SSH (use a GitHub Personal Access Token with `repo` read access as the password, or an SSH key):
-   ```bash
-   mkdir -p /mnt/user/appdata/article-to-audio/{config,data}
-   git clone https://github.com/jdk231/article-to-audio.git /mnt/user/appdata/article-to-audio/src
-   ```
-2. Copy the starter config files into `config/` and fix Unraid ownership (`nobody:users`):
-   ```bash
-   cp /mnt/user/appdata/article-to-audio/src/feeds.yaml /mnt/user/appdata/article-to-audio/config/
-   cp /mnt/user/appdata/article-to-audio/src/urls.txt /mnt/user/appdata/article-to-audio/config/
-   chown -R 99:100 /mnt/user/appdata/article-to-audio
-   ```
-3. Edit `/mnt/user/appdata/article-to-audio/config/feeds.yaml` to add your Substack feeds (`https://<name>.substack.com/feed`) and pick voices per publication (`Where's Your Ed At` is already configured!).
-4. Edit `/mnt/user/appdata/article-to-audio/src/docker-compose.yml`:
-   - Set `SPEACHES_URL` to your Unraid LAN IP + Speaches port (e.g. `http://192.168.1.50:8000`).
-   - Update the `/podcasts` volume host path to match your **Audiobookshelf Podcasts** folder (e.g. `/mnt/user/media/podcasts:/podcasts`).
-   - *(Optional)* Uncomment `ABS_URL`, `ABS_API_TOKEN`, and `ABS_LIBRARY_ID` to trigger instant scans in Audiobookshelf when new episodes finish.
-5. Build and start the container (via SSH or Unraid's **Compose Manager** plugin):
-   ```bash
-   cd /mnt/user/appdata/article-to-audio/src
-   docker compose up -d --build
-   docker logs -f article-to-audio
-   ```
+GitHub Actions automatically builds and publishes the container image to **`ghcr.io/jdk231/article-to-audio:latest`** on every push to `main`.
 
-To pull future updates on Unraid:
-```bash
-cd /mnt/user/appdata/article-to-audio/src
-git pull && docker compose up -d --build
-```
+1. **Private GHCR auth (one-time):** Because this repository is private, Unraid needs permission to pull the image. Choose either:
+   - **Keep image private:** Run `docker login ghcr.io -u jdk231` once in Unraid's web terminal using a GitHub Personal Access Token (classic) with `read:packages` scope.
+   - **OR make just the package public:** In GitHub → your `article-to-audio` package → **Package settings → Change visibility → Public** (the image contains no secrets or personal feeds; your feeds live only on Unraid). Then no `docker login` is needed.
+2. In Unraid WebUI, go to **Docker → Compose → Add New Stack**, name it `article-to-audio`, and click **Edit Stack → Compose File**.
+3. Paste the contents of `docker-compose.yml` and adjust:
+   - `SPEACHES_URL` → your Unraid LAN IP + Speaches port (e.g. `http://192.168.1.50:8000`)
+   - `/mnt/user/media/podcasts:/podcasts` → the exact host folder your **Audiobookshelf Podcasts** library uses
+   - *(Optional)* Uncomment `ABS_URL`, `ABS_API_TOKEN`, and `ABS_LIBRARY_ID` for instant Audiobookshelf library scans.
+4. Click **Compose Up**.
+   - On first start, the container automatically fixes `PUID=99`/`PGID=100` permissions and creates starter `feeds.yaml` and `urls.txt` in `/mnt/user/appdata/article-to-audio/config/`.
+5. Edit `/mnt/user/appdata/article-to-audio/config/feeds.yaml` (via Unraid's File Manager or SMB share) to add your Substack feeds (`https://<name>.substack.com/feed`). New feeds are picked up automatically on the next poll cycle—or click **Compose Down / Up** (or restart the container) to run right away.
+
+To update later in Compose Manager, just click **Update Stack**.
 
 ---
 
