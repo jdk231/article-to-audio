@@ -57,6 +57,7 @@ log = logging.getLogger("article-to-audio")
 
 SPEACHES_URL = os.environ.get("SPEACHES_URL", "http://speaches:8000").rstrip("/")
 SPEACHES_API_KEY = os.environ.get("SPEACHES_API_KEY", "not-needed")
+TTS_MODEL_ENV = os.environ.get("TTS_MODEL", "").strip()
 CONFIG_PATH = Path(os.environ.get("CONFIG_PATH", "/config/feeds.yaml"))
 URLS_QUEUE_PATH = Path(os.environ.get("URLS_QUEUE_PATH", "/config/urls.txt"))
 OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "/podcasts"))
@@ -250,10 +251,15 @@ DEFAULT_SETTINGS = {
 def load_config() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     with config_lock:
         if not CONFIG_PATH.exists():
-            return dict(DEFAULT_SETTINGS), []
+            defaults = dict(DEFAULT_SETTINGS)
+            if TTS_MODEL_ENV:
+                defaults["model"] = TTS_MODEL_ENV
+            return defaults, []
         raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
         defaults = dict(DEFAULT_SETTINGS)
         defaults.update(raw.get("defaults") or {})
+        if TTS_MODEL_ENV:
+            defaults["model"] = TTS_MODEL_ENV
         feeds = raw.get("feeds") or []
         return defaults, feeds
 
@@ -787,7 +793,19 @@ def trigger_audiobookshelf_scan() -> bool:
         return False
 
 
-def check_speaches_health(expected_model: str) -> dict[str, Any]:
+_health_cache: dict[str, Any] = {"ts": 0.0, "model": "", "data": None}
+
+
+def check_speaches_health(expected_model: str, force: bool = False) -> dict[str, Any]:
+    now = time.monotonic()
+    if (
+        not force
+        and _health_cache["data"] is not None
+        and _health_cache["model"] == expected_model
+        and (now - _health_cache["ts"]) < 20.0
+    ):
+        return _health_cache["data"]
+
     try:
         with httpx.Client(timeout=5.0) as client:
             resp = client.get(
@@ -797,22 +815,28 @@ def check_speaches_health(expected_model: str) -> dict[str, Any]:
             resp.raise_for_status()
             data = resp.json()
             models = [m.get("id", "") for m in data.get("data", []) if isinstance(m, dict)]
-            has_model = any(expected_model in m for m in models)
-            return {
+            has_model = any(
+                expected_model == m or expected_model in m for m in models
+            )
+            result = {
                 "ok": True,
                 "url": SPEACHES_URL,
                 "model_loaded": has_model,
                 "expected_model": expected_model,
                 "models_count": len(models),
+                "models": models[:20],
             }
     except Exception as exc:
-        return {
+        result = {
             "ok": False,
             "url": SPEACHES_URL,
             "model_loaded": False,
             "expected_model": expected_model,
             "error": str(exc),
         }
+
+    _health_cache.update({"ts": now, "model": expected_model, "data": result})
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1303,6 +1327,7 @@ def api_update_defaults(req: DefaultsUpdateRequest) -> dict[str, Any]:
     for field_name, val in req.model_dump(exclude_none=True).items():
         defaults[field_name] = val
     save_config(defaults, feeds)
+    _health_cache["ts"] = 0.0
     return {"saved": True, "defaults": defaults}
 
 
@@ -1702,6 +1727,39 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="list" id="articlesList"></div>
   </div>
+
+  <!-- TTS Settings -->
+  <div class="card">
+    <div class="card-head">
+      <h2>TTS Settings</h2>
+      <span class="item-meta" id="ttsEndpointLabel"></span>
+    </div>
+    <div class="grid">
+      <div class="field">
+        <label for="cfgModel">TTS Model Name (use <code>kokoro</code> for kokoro-gpu)</label>
+        <input id="cfgModel" list="modelSuggestions" placeholder="kokoro" />
+        <datalist id="modelSuggestions">
+          <option value="kokoro"></option>
+          <option value="speaches-ai/Kokoro-82M-v1.0-ONNX"></option>
+        </datalist>
+      </div>
+      <div class="field">
+        <label for="cfgBitrate">MP3 Bitrate</label>
+        <select id="cfgBitrate">
+          <option value="64k">64k (Smaller files)</option>
+          <option value="96k">96k (Balanced — Default)</option>
+          <option value="128k">128k (Higher quality)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cfgInitial">Initial Episodes per New Feed</label>
+        <input id="cfgInitial" type="number" min="0" max="50" value="2" />
+      </div>
+    </div>
+    <div class="row">
+      <button class="secondary sm" onclick="saveSettings()">Save Settings</button>
+    </div>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -1709,6 +1767,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 <script>
 let state = null;
 let voicesPopulated = false;
+let settingsPopulated = false;
 
 function showToast(msg) {
   const el = document.getElementById("toast");
@@ -1751,9 +1810,17 @@ function render() {
 
   // Status badges
   const sp = state.health.speaches;
-  let spDot = "err", spText = "Speaches Unreachable";
-  if (sp.ok && sp.model_loaded) { spDot = "ok"; spText = "Speaches + Kokoro Ready"; }
-  else if (sp.ok) { spDot = "warn"; spText = "Speaches Connected (Kokoro not pulled yet)"; }
+  let spDot = "err", spText = "TTS Unreachable";
+  if (sp.ok && sp.model_loaded) { spDot = "ok"; spText = `TTS Ready (${sp.expected_model})`; }
+  else if (sp.ok) { spDot = "warn"; spText = `TTS Connected (model "${sp.expected_model}" not listed)`; }
+
+  document.getElementById("ttsEndpointLabel").textContent = sp.url || "";
+  if (!settingsPopulated) {
+    settingsPopulated = true;
+    document.getElementById("cfgModel").value = state.defaults.model || "kokoro";
+    document.getElementById("cfgBitrate").value = state.defaults.audio_bitrate || "96k";
+    document.getElementById("cfgInitial").value = state.defaults.max_initial_episodes ?? 2;
+  }
 
   const absBadge = state.health.audiobookshelf_configured
     ? `<span class="badge"><span class="dot ok"></span>ABS Auto-Scan On <button class="secondary sm" style="padding:2px 7px;margin-left:4px;" onclick="scanAbs()">Scan</button></span>`
@@ -1952,6 +2019,20 @@ async function previewVoice(selectId, speedId) {
 async function scanAbs() {
   const res = await fetch("/api/abs/scan", {method: "POST"});
   showToast(res.ok ? "Triggered Audiobookshelf scan!" : "ABS scan failed");
+}
+
+async function saveSettings() {
+  const model = document.getElementById("cfgModel").value.trim();
+  const audio_bitrate = document.getElementById("cfgBitrate").value;
+  const max_initial_episodes = parseInt(document.getElementById("cfgInitial").value, 10);
+  const res = await fetch("/api/defaults", {
+    method: "PUT",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({model, audio_bitrate, max_initial_episodes})
+  });
+  if (!res.ok) return showToast("Failed to save settings");
+  showToast("Settings saved!");
+  fetchState();
 }
 
 fetchState();

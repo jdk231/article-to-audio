@@ -1,8 +1,22 @@
 services:
+  kokoro-gpu:
+    image: ghcr.io/remsky/kokoro-fastapi-gpu:latest
+    container_name: kokoro-gpu
+    restart: unless-stopped
+    runtime: nvidia
+    ports:
+      - "8880:8880"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - USE_GPU=true
+
   article-to-audio:
     image: ghcr.io/jdk231/article-to-audio:latest
     container_name: article-to-audio
     restart: unless-stopped
+    depends_on:
+      - kokoro-gpu
     ports:
       - "8090:8090"
     environment:
@@ -10,12 +24,11 @@ services:
       - PGID=100
       - TZ=America/Chicago
       - WEB_PORT=8090
-      # Point to your existing Speaches container (Unraid LAN IP + Speaches port, usually 8000)
-      - SPEACHES_URL=http://<YOUR_UNRAID_IP>:8000
+      - SPEACHES_URL=http://kokoro-gpu:8880
+      - TTS_MODEL=kokoro
       - POLL_INTERVAL_MINUTES=60
       - LOG_LEVEL=INFO
       # Optional: trigger an instant Audiobookshelf scan whenever new episodes finish
-      # (Your Audiobookshelf Web UI is on port 13378)
       # - ABS_URL=http://<YOUR_UNRAID_IP>:13378
       # - ABS_API_TOKEN=your_audiobookshelf_api_token
       # - ABS_LIBRARY_ID=your_articles_library_id
