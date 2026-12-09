@@ -3,22 +3,26 @@ services:
     image: ghcr.io/jdk231/article-to-audio:latest
     container_name: article-to-audio
     restart: unless-stopped
+    ports:
+      - "8090:8090"
     environment:
       - PUID=99
       - PGID=100
       - TZ=America/Chicago
+      - WEB_PORT=8090
       # Point to your existing Speaches container (Unraid LAN IP + Speaches port, usually 8000)
-      - SPEACHES_URL=http://192.168.1.100:8000
+      - SPEACHES_URL=http://<YOUR_UNRAID_IP>:8000
       - POLL_INTERVAL_MINUTES=60
       - LOG_LEVEL=INFO
-      # Optional: trigger an instant Audiobookshelf scan whenever new episodes are generated
-      # - ABS_URL=http://192.168.1.100:13378
+      # Optional: trigger an instant Audiobookshelf scan whenever new episodes finish
+      # (Your Audiobookshelf Web UI is on port 13378)
+      # - ABS_URL=http://<YOUR_UNRAID_IP>:13378
       # - ABS_API_TOKEN=your_audiobookshelf_api_token
-      # - ABS_LIBRARY_ID=your_podcast_library_id
+      # - ABS_LIBRARY_ID=your_articles_library_id
     volumes:
       # Auto-creates starter feeds.yaml and urls.txt on first boot
       - /mnt/user/appdata/article-to-audio/config:/config
       # Persistent SQLite database tracking already-converted posts
       - /mnt/user/appdata/article-to-audio/data:/data
-      # Point this to the SAME host folder as your Audiobookshelf "Podcasts" library
-      - /mnt/user/media/podcasts:/podcasts
+      # Matches your Audiobookshelf Articles path
+      - /mnt/user/data/media/articles:/podcasts

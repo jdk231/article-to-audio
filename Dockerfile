@@ -16,6 +16,9 @@ RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 ENV PYTHONUNBUFFERED=1 \
     PUID=99 \
-    PGID=100
+    PGID=100 \
+    WEB_PORT=8090
+
+EXPOSE 8090
 
 ENTRYPOINT ["/app/entrypoint.sh"]

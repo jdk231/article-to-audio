@@ -3,13 +3,14 @@
 Automatically converts free Substack newsletters and blogs (including **Where's Your Ed At**) into word-for-word spoken MP3 podcast episodes using your existing **Speaches** TTS container, then drops them straight into **Audiobookshelf** for listening on iOS over **Tailscale**.
 
 ## What It Does
+- **Built-in Web UI (port `8090`)**: Paste any Substack/blog URL to convert on demand, add/remove RSS subscriptions, pick Kokoro voices per publication, preview voices in your browser, and watch live chunk-by-chunk conversion progress (works on iPhone over Tailscale too).
 - Polls RSS feeds on a schedule (Substack `/feed`, Ghost `/rss/`, or standard RSS/Atom).
 - Extracts the **full word-for-word article** (with automatic webpage fallback if a feed only includes a short teaser).
 - Cleans boilerplate ("Subscribe now", raw URLs, `[1]` footnote brackets) so long 30–50 minute pieces sound natural.
 - Chunks text cleanly along paragraph/sentence boundaries and synthesizes via your local **Speaches** (`Kokoro-82M`) container.
-- Saves episodes into Audiobookshelf's exact **Podcast** folder layout with auto-downloaded cover art and ID3 metadata (`Title`, `Show`, `Author`, `Date`, `Show Notes`, embedded artwork):
+- Saves episodes into Audiobookshelf's exact **Podcast** folder layout (`/mnt/user/data/media/articles/`) with auto-downloaded cover art and ID3 metadata (`Title`, `Show`, `Author`, `Date`, `Show Notes`, embedded artwork):
   ```text
-  /podcasts/
+  /mnt/user/data/media/articles/
   ├── Where's Your Ed At/
   │   ├── cover.jpg
   │   └── 2026-12-09 - Article Title.mp3
@@ -17,8 +18,7 @@ Automatically converts free Substack newsletters and blogs (including **Where's 
       ├── cover.jpg
       └── 2026-12-08 - Another Post.mp3
   ```
-- Tracks processed posts in SQLite (`/data/state.db`) and only converts the newest `max_initial_episodes` (default `2`) on first run so you don't trigger hours of backlog rendering.
-- Supports **one-off articles** via `urls.txt` or CLI `--url`.
+- Tracks processed posts in SQLite (`/data/state.db`) and only converts the newest `max_initial_episodes` (default `2`) on first run so you don't trigger hours of backlog rendering. You can convert any skipped older post later with one click in the Web UI.
 
 ---
 
@@ -54,11 +54,15 @@ GitHub Actions automatically builds and publishes the container image to **`ghcr
 2. In Unraid WebUI, go to **Docker → Compose → Add New Stack**, name it `article-to-audio`, and click **Edit Stack → Compose File**.
 3. Paste the contents of `docker-compose.yml` and adjust:
    - `SPEACHES_URL` → your Unraid LAN IP + Speaches port (e.g. `http://192.168.1.50:8000`)
-   - `/mnt/user/media/podcasts:/podcasts` → the exact host folder your **Audiobookshelf Podcasts** library uses
+   - `/mnt/user/data/media/articles:/podcasts` → already set to match your Audiobookshelf Articles folder
    - *(Optional)* Uncomment `ABS_URL`, `ABS_API_TOKEN`, and `ABS_LIBRARY_ID` for instant Audiobookshelf library scans.
 4. Click **Compose Up**.
    - On first start, the container automatically fixes `PUID=99`/`PGID=100` permissions and creates starter `feeds.yaml` and `urls.txt` in `/mnt/user/appdata/article-to-audio/config/`.
-5. Edit `/mnt/user/appdata/article-to-audio/config/feeds.yaml` (via Unraid's File Manager or SMB share) to add your Substack feeds (`https://<name>.substack.com/feed`). New feeds are picked up automatically on the next poll cycle—or click **Compose Down / Up** (or restart the container) to run right away.
+5. Open the **Web UI** at **`http://<YOUR_UNRAID_IP>:8090`** (also reachable from your iPhone over Tailscale):
+   - Paste any Substack or blog link to convert on demand
+   - Add/remove RSS subscriptions and pick voices per publication
+   - Click **Test Voice** to preview voices directly in the browser
+   - Watch live chunk-by-chunk progress and check Speaches connection status
 
 To update later in Compose Manager, just click **Update Stack**.
 
@@ -66,9 +70,9 @@ To update later in Compose Manager, just click **Update Stack**.
 
 ## 3. Configure Audiobookshelf
 
-1. In Audiobookshelf, go to **Settings → Libraries → Add Library**.
+1. In Audiobookshelf (`http://<YOUR_UNRAID_IP>:13378`), go to **Settings → Libraries → Add Library**.
 2. Choose **Media Type: Podcasts** (important—Podcasts use one folder per publication and treat each MP3 as an episode).
-3. Name it something like **Articles** or **Newsletters** and point its folder to the same path you mapped to `/podcasts`.
+3. Name it **Articles** and choose `/mnt/user/data/media/articles/` as its folder.
 4. Under the library's **Scanner** settings, keep **Watcher** enabled (or configure `ABS_URL` / `ABS_API_TOKEN` / `ABS_LIBRARY_ID` in `docker-compose.yml` for instant API-triggered scans).
    - You can find your API token in Audiobookshelf under **Settings → Users → (your user)**, and the Library ID in the browser URL when viewing that library.
 
