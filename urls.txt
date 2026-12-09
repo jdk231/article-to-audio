@@ -1,0 +1,3 @@
+# Paste any one-off article URLs below (one per line) to convert them into
+# the "Saved Articles" podcast folder on the next poll cycle.
+# Completed URLs are automatically commented out.
