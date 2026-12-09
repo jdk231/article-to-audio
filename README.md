@@ -30,8 +30,8 @@ Verify your `Speaches` container has the Kokoro TTS model downloaded (replace `<
 # List available/downloaded TTS models in Speaches
 curl http://<UNRAID_IP>:8000/v1/models
 
-# If speaches-ai/Kokoro-82M-v1.0-ONNX is not downloaded yet, pull it via Speaches:
-docker exec -it Speaches uvx speaches-cli model download speaches-ai/Kokoro-82M-v1.0-ONNX
+# If speaches-ai/Kokoro-82M-v1.0-ONNX is not downloaded yet, pull it via Speaches' HTTP API:
+curl -X POST "http://<UNRAID_IP>:8000/v1/models/speaches-ai/Kokoro-82M-v1.0-ONNX"
 ```
 
 Quick voice test:
