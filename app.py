@@ -1005,14 +1005,19 @@ def prepare_reference_wav(
     dest_wav: Path,
     start_sec: float | None = None,
     duration_sec: float | None = None,
+    max_duration_sec: float = 28.0,
 ) -> float:
-    """Convert any audio/video clip to a clean 24kHz mono 16-bit WAV for Chatterbox."""
+    """Convert any audio/video clip to a clean 24kHz mono 16-bit WAV (capped <= 28s for Chatterbox)."""
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
     if start_sec is not None and start_sec > 0:
         cmd += ["-ss", f"{start_sec:.3f}"]
     cmd += ["-i", str(src_path)]
-    if duration_sec is not None and duration_sec > 0:
-        cmd += ["-t", f"{duration_sec:.3f}"]
+    effective_dur = (
+        min(duration_sec, max_duration_sec)
+        if (duration_sec is not None and duration_sec > 0)
+        else max_duration_sec
+    )
+    cmd += ["-t", f"{effective_dur:.3f}"]
     cmd += [
         "-vn",
         "-ac",
@@ -1788,12 +1793,26 @@ async def api_chatterbox_upload_reference(
                 f"{chatterbox_url}/upload_reference",
                 files={"files": (target_filename, wav_bytes, "audio/wav")},
             )
-            if resp.status_code >= 400:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+            data = None
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if resp.status_code >= 400 or (
+                isinstance(data, dict) and data.get("errors") and not data.get("uploaded_files")
+            ):
+                detail = resp.text[:300]
+                if isinstance(data, dict) and data.get("errors"):
+                    errs = [
+                        e.get("error", str(e)) if isinstance(e, dict) else str(e)
+                        for e in data["errors"]
+                    ]
+                    detail = "; ".join(errs)
+                raise RuntimeError(detail)
     except Exception as exc:
         raise HTTPException(
             status_code=502,
-            detail=f"Failed uploading voice sample to Chatterbox ({chatterbox_url}): {exc}",
+            detail=f"Chatterbox rejected voice upload: {exc}",
         )
 
     _chatterbox_health_cache["ts"] = 0.0
