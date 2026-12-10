@@ -39,7 +39,7 @@ import trafilatura
 import uvicorn
 import yaml
 from bs4 import BeautifulSoup
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from mutagen.id3 import APIC, COMM, ID3, TALB, TDRC, TIT2, TPE1, TPE2, ID3NoHeaderError
 from pydantic import BaseModel, Field
@@ -57,6 +57,7 @@ log = logging.getLogger("article-to-audio")
 
 SPEACHES_URL = os.environ.get("SPEACHES_URL", "http://speaches:8000").rstrip("/")
 SPEACHES_API_KEY = os.environ.get("SPEACHES_API_KEY", "not-needed")
+CHATTERBOX_URL = os.environ.get("CHATTERBOX_URL", "").rstrip("/")
 TTS_MODEL_ENV = os.environ.get("TTS_MODEL", "").strip()
 CONFIG_PATH = Path(os.environ.get("CONFIG_PATH", "/config/feeds.yaml"))
 URLS_QUEUE_PATH = Path(os.environ.get("URLS_QUEUE_PATH", "/config/urls.txt"))
@@ -239,13 +240,26 @@ def mark_feed_initialized(feed_url: str) -> None:
 
 
 DEFAULT_SETTINGS = {
+    "tts_engine": "speaches",
     "model": "speaches-ai/Kokoro-82M-v1.0-ONNX",
     "voice": "af_heart",
     "speed": 1.0,
     "max_initial_episodes": 2,
     "max_chunk_chars": 700,
     "audio_bitrate": "96k",
+    "chatterbox_url": "",
+    "chatterbox_voice_mode": "clone",
+    "chatterbox_chunk_chars": 280,
+    "chatterbox_exaggeration": 0.5,
+    "chatterbox_cfg_weight": 0.5,
+    "chatterbox_temperature": 0.8,
 }
+
+
+def get_chatterbox_url(settings: dict[str, Any] | None = None) -> str:
+    if settings and settings.get("chatterbox_url"):
+        return str(settings["chatterbox_url"]).strip().rstrip("/")
+    return CHATTERBOX_URL
 
 
 def load_config() -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -254,12 +268,16 @@ def load_config() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             defaults = dict(DEFAULT_SETTINGS)
             if TTS_MODEL_ENV:
                 defaults["model"] = TTS_MODEL_ENV
+            if CHATTERBOX_URL:
+                defaults["chatterbox_url"] = CHATTERBOX_URL
             return defaults, []
         raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
         defaults = dict(DEFAULT_SETTINGS)
         defaults.update(raw.get("defaults") or {})
         if TTS_MODEL_ENV:
             defaults["model"] = TTS_MODEL_ENV
+        if not defaults.get("chatterbox_url") and CHATTERBOX_URL:
+            defaults["chatterbox_url"] = CHATTERBOX_URL
         feeds = raw.get("feeds") or []
         return defaults, feeds
 
@@ -601,6 +619,78 @@ def synthesize_chunk(
     raise RuntimeError(f"TTS chunk failed after {retries} attempts: {last_err}")
 
 
+def synthesize_chunk_chatterbox(
+    client: httpx.Client,
+    chatterbox_url: str,
+    text: str,
+    voice: str,
+    voice_mode: str,
+    speed: float,
+    dest_wav: Path,
+    chunk_chars: int = 280,
+    exaggeration: float = 0.5,
+    cfg_weight: float = 0.5,
+    temperature: float = 0.8,
+    retries: int = 3,
+) -> None:
+    if not chatterbox_url:
+        raise RuntimeError(
+            "Chatterbox URL is not configured. Set CHATTERBOX_URL in docker-compose.yml or TTS Settings."
+        )
+    if not voice:
+        raise RuntimeError(
+            "No Chatterbox voice selected. Upload a reference clip or choose a predefined voice."
+        )
+
+    mode = "predefined" if voice_mode == "predefined" else "clone"
+    payload: dict[str, Any] = {
+        "text": text,
+        "voice_mode": mode,
+        "output_format": "wav",
+        "split_text": True,
+        "chunk_size": max(150, int(chunk_chars)),
+        "speed_factor": speed,
+        "exaggeration": exaggeration,
+        "cfg_weight": cfg_weight,
+        "temperature": temperature,
+    }
+    if mode == "predefined":
+        payload["predefined_voice_id"] = voice
+    else:
+        payload["reference_audio_filename"] = voice
+
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = client.post(
+                f"{chatterbox_url}/tts",
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            if resp.status_code >= 400:
+                detail = resp.text[:400].strip()
+                raise RuntimeError(f"HTTP {resp.status_code} from Chatterbox: {detail}")
+            if len(resp.content) < 100:
+                raise RuntimeError(
+                    f"Chatterbox returned empty/tiny audio ({len(resp.content)} bytes)"
+                )
+            dest_wav.write_bytes(resp.content)
+            return
+        except Exception as exc:
+            last_err = exc
+            wait_s = attempt * 4
+            log.warning(
+                "Chatterbox chunk attempt %d/%d failed (%s). Retrying in %ds...",
+                attempt,
+                retries,
+                exc,
+                wait_s,
+            )
+            time.sleep(wait_s)
+
+    raise RuntimeError(f"Chatterbox chunk failed after {retries} attempts: {last_err}")
+
+
 def stitch_wavs_to_mp3(wav_files: list[Path], output_mp3: Path, bitrate: str = "96k") -> None:
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
         concat_list = Path(f.name)
@@ -705,24 +795,40 @@ def render_article_to_audio(
     if not article.paragraphs:
         raise ValueError(f"No readable text found for article: {article.title}")
 
+    engine = str(settings.get("tts_engine") or "speaches").lower()
+    is_chatterbox = engine == "chatterbox"
+    chatterbox_url = get_chatterbox_url(settings)
+    voice_mode = str(settings.get("chatterbox_voice_mode") or "clone").lower()
+    chunk_limit = int(
+        settings.get("chatterbox_chunk_chars", 280)
+        if is_chatterbox
+        else settings.get("max_chunk_chars", 700)
+    )
+
     intro = f"{article.title}, by {article.author}. Published {article.published.strftime('%B %d, %Y')}."
     all_paragraphs = [intro] + article.paragraphs
-    chunks = chunk_paragraphs(all_paragraphs, max_chars=int(settings["max_chunk_chars"]))
+    chunks = chunk_paragraphs(all_paragraphs, max_chars=chunk_limit)
 
     total_words = sum(len(p.split()) for p in article.paragraphs)
     est_minutes = max(1, round(total_words / 160))
+    engine_label = f"chatterbox/{voice_mode}" if is_chatterbox else "speaches"
     log.info(
-        "Rendering [%s] '%s' (~%d words, ~%d min, %d TTS chunks, voice=%s)",
+        "Rendering [%s] '%s' (~%d words, ~%d min, %d TTS chunks, engine=%s, voice=%s)",
         article.feed_name,
         article.title,
         total_words,
         est_minutes,
         len(chunks),
+        engine_label,
         settings["voice"],
     )
 
     if progress_cb:
-        progress_cb(0, len(chunks), f"Synthesizing (~{total_words:,} words, ~{est_minutes} min)")
+        progress_cb(
+            0,
+            len(chunks),
+            f"Synthesizing via {engine_label} (~{total_words:,} words, ~{est_minutes} min)",
+        )
 
     show_dir = OUTPUT_DIR / sanitize_filename(article.feed_name, max_len=80)
     show_dir.mkdir(parents=True, exist_ok=True)
@@ -735,20 +841,40 @@ def render_article_to_audio(
     with tempfile.TemporaryDirectory(prefix="a2a_") as tmp:
         tmp_dir = Path(tmp)
         wav_files: list[Path] = []
-        with httpx.Client(timeout=180.0) as client:
+        client_timeout = 300.0 if is_chatterbox else 180.0
+        with httpx.Client(timeout=client_timeout) as client:
             for idx, chunk_text in enumerate(chunks, start=1):
                 wav_path = tmp_dir / f"chunk_{idx:05d}.wav"
-                synthesize_chunk(
-                    client=client,
-                    text=chunk_text,
-                    model=settings["model"],
-                    voice=settings["voice"],
-                    speed=float(settings["speed"]),
-                    dest_wav=wav_path,
-                )
+                if is_chatterbox:
+                    synthesize_chunk_chatterbox(
+                        client=client,
+                        chatterbox_url=chatterbox_url,
+                        text=chunk_text,
+                        voice=str(settings["voice"]),
+                        voice_mode=voice_mode,
+                        speed=float(settings.get("speed", 1.0)),
+                        dest_wav=wav_path,
+                        chunk_chars=chunk_limit,
+                        exaggeration=float(settings.get("chatterbox_exaggeration", 0.5)),
+                        cfg_weight=float(settings.get("chatterbox_cfg_weight", 0.5)),
+                        temperature=float(settings.get("chatterbox_temperature", 0.8)),
+                    )
+                else:
+                    synthesize_chunk(
+                        client=client,
+                        text=chunk_text,
+                        model=settings["model"],
+                        voice=settings["voice"],
+                        speed=float(settings["speed"]),
+                        dest_wav=wav_path,
+                    )
                 wav_files.append(wav_path)
                 if progress_cb:
-                    progress_cb(idx, len(chunks), f"Synthesizing chunk {idx} / {len(chunks)}")
+                    progress_cb(
+                        idx,
+                        len(chunks),
+                        f"Synthesizing chunk {idx} / {len(chunks)} ({engine_label})",
+                    )
                 if idx % 20 == 0 or idx == len(chunks):
                     log.info("  Progress: %d / %d chunks", idx, len(chunks))
 
@@ -794,6 +920,115 @@ def trigger_audiobookshelf_scan() -> bool:
 
 
 _health_cache: dict[str, Any] = {"ts": 0.0, "model": "", "data": None}
+_chatterbox_health_cache: dict[str, Any] = {"ts": 0.0, "url": "", "data": None}
+
+
+def _normalize_voice_entries(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    entries: list[dict[str, str]] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            fid = item.strip()
+            label = Path(fid).stem.replace("_", " ").replace("-", " ").strip() or fid
+            entries.append({"id": fid, "label": label})
+        elif isinstance(item, dict):
+            fid = str(item.get("filename") or item.get("id") or item.get("name") or "").strip()
+            if not fid:
+                continue
+            label = str(
+                item.get("display_name")
+                or item.get("label")
+                or Path(fid).stem.replace("_", " ").replace("-", " ")
+            ).strip() or fid
+            entries.append({"id": fid, "label": label})
+    return entries
+
+
+def check_chatterbox_health(chatterbox_url: str, force: bool = False) -> dict[str, Any]:
+    url = (chatterbox_url or "").strip().rstrip("/")
+    if not url:
+        return {
+            "configured": False,
+            "ok": False,
+            "url": "",
+            "reference_files": [],
+            "predefined_voices": [],
+        }
+
+    now = time.monotonic()
+    if (
+        not force
+        and _chatterbox_health_cache["data"] is not None
+        and _chatterbox_health_cache["url"] == url
+        and (now - _chatterbox_health_cache["ts"]) < 20.0
+    ):
+        return _chatterbox_health_cache["data"]
+
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            ref_resp = client.get(f"{url}/get_reference_files")
+            ref_resp.raise_for_status()
+            ref_files = _normalize_voice_entries(ref_resp.json())
+
+            pre_voices: list[dict[str, str]] = []
+            try:
+                pre_resp = client.get(f"{url}/get_predefined_voices")
+                if pre_resp.is_success:
+                    pre_voices = _normalize_voice_entries(pre_resp.json())
+            except Exception as exc:
+                log.debug("Could not fetch Chatterbox predefined voices: %s", exc)
+
+            result = {
+                "configured": True,
+                "ok": True,
+                "url": url,
+                "reference_files": ref_files,
+                "predefined_voices": pre_voices,
+            }
+    except Exception as exc:
+        result = {
+            "configured": True,
+            "ok": False,
+            "url": url,
+            "reference_files": [],
+            "predefined_voices": [],
+            "error": str(exc),
+        }
+
+    _chatterbox_health_cache.update({"ts": now, "url": url, "data": result})
+    return result
+
+
+def prepare_reference_wav(
+    src_path: Path,
+    dest_wav: Path,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
+) -> float:
+    """Convert any audio/video clip to a clean 24kHz mono 16-bit WAV for Chatterbox."""
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if start_sec is not None and start_sec > 0:
+        cmd += ["-ss", f"{start_sec:.3f}"]
+    cmd += ["-i", str(src_path)]
+    if duration_sec is not None and duration_sec > 0:
+        cmd += ["-t", f"{duration_sec:.3f}"]
+    cmd += [
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "24000",
+        "-c:a",
+        "pcm_s16le",
+        str(dest_wav),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not dest_wav.exists() or dest_wav.stat().st_size <= 44:
+        err = (proc.stderr or "").strip() or "ffmpeg could not decode this audio file"
+        raise RuntimeError(err)
+    pcm_bytes = max(0, dest_wav.stat().st_size - 44)
+    return round(pcm_bytes / (24000 * 2), 1)
 
 
 def check_speaches_health(expected_model: str, force: bool = False) -> dict[str, Any]:
@@ -955,6 +1190,8 @@ def process_single_url(
     show_name: str = "Saved Articles",
     voice: str | None = None,
     speed: float | None = None,
+    tts_engine: str | None = None,
+    chatterbox_voice_mode: str | None = None,
     force: bool = False,
     status_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
@@ -965,6 +1202,10 @@ def process_single_url(
         return 0
 
     settings = dict(defaults)
+    if tts_engine:
+        settings["tts_engine"] = tts_engine
+    if chatterbox_voice_mode:
+        settings["chatterbox_voice_mode"] = chatterbox_voice_mode
     if voice:
         settings["voice"] = voice
     if speed is not None:
@@ -1171,6 +1412,8 @@ class WorkerManager:
                         show_name=job.payload.get("show_name") or "Saved Articles",
                         voice=job.payload.get("voice"),
                         speed=job.payload.get("speed"),
+                        tts_engine=job.payload.get("tts_engine"),
+                        chatterbox_voice_mode=job.payload.get("chatterbox_voice_mode"),
                         force=bool(job.payload.get("force", True)),
                         status_cb=self._update_active,
                     )
@@ -1212,7 +1455,9 @@ app = FastAPI(title="Article-to-Audio")
 class ConvertUrlRequest(BaseModel):
     url: str
     show_name: str = "Saved Articles"
+    tts_engine: str | None = None
     voice: str | None = None
+    chatterbox_voice_mode: str | None = None
     speed: float | None = Field(default=None, ge=0.5, le=2.0)
     force: bool = True
 
@@ -1221,21 +1466,32 @@ class FeedItemRequest(BaseModel):
     name: str
     url: str
     author: str | None = None
+    tts_engine: str | None = None
     voice: str | None = None
+    chatterbox_voice_mode: str | None = None
     speed: float | None = Field(default=None, ge=0.5, le=2.0)
     max_initial_episodes: int | None = Field(default=None, ge=0, le=50)
 
 
 class DefaultsUpdateRequest(BaseModel):
+    tts_engine: str | None = None
     model: str | None = None
     voice: str | None = None
     speed: float | None = Field(default=None, ge=0.5, le=2.0)
     max_initial_episodes: int | None = Field(default=None, ge=0, le=50)
     audio_bitrate: str | None = None
+    chatterbox_url: str | None = None
+    chatterbox_voice_mode: str | None = None
+    chatterbox_chunk_chars: int | None = Field(default=None, ge=120, le=800)
+    chatterbox_exaggeration: float | None = Field(default=None, ge=0.0, le=2.0)
+    chatterbox_cfg_weight: float | None = Field(default=None, ge=0.0, le=1.5)
+    chatterbox_temperature: float | None = Field(default=None, ge=0.05, le=2.0)
 
 
 class VoicePreviewRequest(BaseModel):
+    tts_engine: str = "speaches"
     voice: str = "af_heart"
+    chatterbox_voice_mode: str = "clone"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
 
 
@@ -1248,14 +1504,20 @@ def index_page() -> str:
 def api_state() -> dict[str, Any]:
     defaults, feeds = load_config()
     speaches = check_speaches_health(defaults.get("model", DEFAULT_SETTINGS["model"]))
+    chatterbox = check_chatterbox_health(get_chatterbox_url(defaults))
     return {
         "defaults": defaults,
         "feeds": feeds,
         "voices": KOKORO_VOICES,
+        "chatterbox_voices": {
+            "reference_files": chatterbox.get("reference_files", []),
+            "predefined_voices": chatterbox.get("predefined_voices", []),
+        },
         "worker": worker.snapshot(),
         "articles": list_recent_articles(limit=60),
         "health": {
             "speaches": speaches,
+            "chatterbox": chatterbox,
             "audiobookshelf_configured": bool(ABS_URL and ABS_API_TOKEN and ABS_LIBRARY_ID),
             "output_dir": str(OUTPUT_DIR),
         },
@@ -1267,13 +1529,23 @@ def api_convert_url(req: ConvertUrlRequest) -> dict[str, Any]:
     url = req.url.strip()
     if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Please enter a valid http:// or https:// URL.")
+    engine = (req.tts_engine or "").strip().lower() or None
+    if engine and engine not in {"speaches", "chatterbox"}:
+        raise HTTPException(status_code=400, detail="Invalid tts_engine (use 'speaches' or 'chatterbox').")
+    if engine == "chatterbox" and not (req.voice or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Select or upload a Chatterbox voice before converting with Chatterbox.",
+        )
     job = worker.enqueue(
         kind="url",
         label=url,
         payload={
             "url": url,
             "show_name": req.show_name.strip() or "Saved Articles",
+            "tts_engine": engine,
             "voice": req.voice or None,
+            "chatterbox_voice_mode": req.chatterbox_voice_mode or None,
             "speed": req.speed,
             "force": req.force,
         },
@@ -1287,11 +1559,24 @@ def api_add_feed(req: FeedItemRequest) -> dict[str, Any]:
     feed_url = normalize_feed_url(req.url)
     name = req.name.strip() or urlparse(feed_url).netloc
 
-    entry: dict[str, Any] = {"name": name, "url": feed_url}
+    engine = (req.tts_engine or "").strip().lower() or "speaches"
+    if engine not in {"speaches", "chatterbox"}:
+        raise HTTPException(status_code=400, detail="Invalid tts_engine (use 'speaches' or 'chatterbox').")
+    if engine == "chatterbox" and not (req.voice or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Select or upload a Chatterbox voice before saving a Chatterbox subscription.",
+        )
+
+    entry: dict[str, Any] = {"name": name, "url": feed_url, "tts_engine": engine}
     if req.author and req.author.strip():
         entry["author"] = req.author.strip()
     if req.voice:
         entry["voice"] = req.voice
+    if engine == "chatterbox":
+        entry["chatterbox_voice_mode"] = (
+            "predefined" if req.chatterbox_voice_mode == "predefined" else "clone"
+        )
     if req.speed is not None:
         entry["speed"] = req.speed
     if req.max_initial_episodes is not None:
@@ -1325,9 +1610,13 @@ def api_delete_feed(index: int) -> dict[str, Any]:
 def api_update_defaults(req: DefaultsUpdateRequest) -> dict[str, Any]:
     defaults, feeds = load_config()
     for field_name, val in req.model_dump(exclude_none=True).items():
-        defaults[field_name] = val
+        if field_name == "chatterbox_url":
+            defaults[field_name] = str(val).strip().rstrip("/")
+        else:
+            defaults[field_name] = val
     save_config(defaults, feeds)
     _health_cache["ts"] = 0.0
+    _chatterbox_health_cache["ts"] = 0.0
     return {"saved": True, "defaults": defaults}
 
 
@@ -1349,13 +1638,17 @@ def api_reconvert_article(guid: str) -> dict[str, Any]:
     if not art.get("url"):
         raise HTTPException(status_code=400, detail="Article has no URL to re-fetch.")
 
-    # Pick matching feed voice if available
+    # Pick matching feed engine/voice if available
     _, feeds = load_config()
+    tts_engine = None
     voice = None
+    chatterbox_voice_mode = None
     speed = None
     for f in feeds:
         if f.get("name") == art["feed_name"]:
+            tts_engine = f.get("tts_engine")
             voice = f.get("voice")
+            chatterbox_voice_mode = f.get("chatterbox_voice_mode")
             speed = f.get("speed")
             break
 
@@ -1366,7 +1659,9 @@ def api_reconvert_article(guid: str) -> dict[str, Any]:
         payload={
             "url": art["url"],
             "show_name": art["feed_name"],
+            "tts_engine": tts_engine,
             "voice": voice,
+            "chatterbox_voice_mode": chatterbox_voice_mode,
             "speed": speed,
             "force": True,
         },
@@ -1377,9 +1672,45 @@ def api_reconvert_article(guid: str) -> dict[str, Any]:
 @app.post("/api/preview-voice")
 def api_preview_voice(req: VoicePreviewRequest) -> Response:
     defaults, _ = load_config()
+    engine = (req.tts_engine or "speaches").strip().lower()
+    sample_text = "Here is how your Substack and blog articles will sound in Audiobookshelf."
+
+    if engine == "chatterbox":
+        chatterbox_url = get_chatterbox_url(defaults)
+        if not chatterbox_url:
+            raise HTTPException(
+                status_code=400,
+                detail="Chatterbox URL is not configured. Add CHATTERBOX_URL or set it in TTS Settings.",
+            )
+        if not req.voice:
+            raise HTTPException(status_code=400, detail="Select a Chatterbox voice to preview.")
+        mode = "predefined" if req.chatterbox_voice_mode == "predefined" else "clone"
+        payload: dict[str, Any] = {
+            "text": sample_text,
+            "voice_mode": mode,
+            "output_format": "wav",
+            "split_text": False,
+            "speed_factor": req.speed,
+            "exaggeration": float(defaults.get("chatterbox_exaggeration", 0.5)),
+            "cfg_weight": float(defaults.get("chatterbox_cfg_weight", 0.5)),
+            "temperature": float(defaults.get("chatterbox_temperature", 0.8)),
+        }
+        if mode == "predefined":
+            payload["predefined_voice_id"] = req.voice
+        else:
+            payload["reference_audio_filename"] = req.voice
+        try:
+            with httpx.Client(timeout=120.0) as client:
+                resp = client.post(f"{chatterbox_url}/tts", json=payload)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                return Response(content=resp.content, media_type="audio/wav")
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Chatterbox preview failed: {exc}")
+
     payload = {
         "model": defaults.get("model", DEFAULT_SETTINGS["model"]),
-        "input": "Here is how your Substack and blog articles will sound in Audiobookshelf.",
+        "input": sample_text,
         "voice": req.voice,
         "response_format": "mp3",
         "speed": req.speed,
@@ -1395,6 +1726,84 @@ def api_preview_voice(req: VoicePreviewRequest) -> Response:
             return Response(content=resp.content, media_type="audio/mpeg")
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Speaches preview failed: {exc}")
+
+
+@app.post("/api/chatterbox/refresh")
+def api_chatterbox_refresh() -> dict[str, Any]:
+    defaults, _ = load_config()
+    cb = check_chatterbox_health(get_chatterbox_url(defaults), force=True)
+    return {"chatterbox": cb}
+
+
+@app.post("/api/chatterbox/upload-reference")
+async def api_chatterbox_upload_reference(
+    file: UploadFile = File(...),
+    voice_name: str = Form(""),
+    start_sec: float | None = Form(None),
+    duration_sec: float | None = Form(None),
+) -> dict[str, Any]:
+    defaults, _ = load_config()
+    chatterbox_url = get_chatterbox_url(defaults)
+    if not chatterbox_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Chatterbox URL is not configured. Set CHATTERBOX_URL in docker-compose.yml or TTS Settings.",
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 50 MB).")
+
+    orig_name = file.filename or "custom_voice.wav"
+    base_name = voice_name.strip() or Path(orig_name).stem
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", base_name).strip("_") or "custom_voice"
+    target_filename = f"{safe_stem[:60]}.wav"
+
+    with tempfile.TemporaryDirectory(prefix="a2a_ref_") as tmp:
+        tmp_dir = Path(tmp)
+        in_ext = Path(orig_name).suffix or ".audio"
+        src_path = tmp_dir / f"input{in_ext}"
+        wav_path = tmp_dir / target_filename
+        src_path.write_bytes(raw_bytes)
+        try:
+            clip_seconds = prepare_reference_wav(
+                src_path=src_path,
+                dest_wav=wav_path,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Could not process audio clip: {exc}",
+            )
+
+        wav_bytes = wav_path.read_bytes()
+
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.post(
+                f"{chatterbox_url}/upload_reference",
+                files={"files": (target_filename, wav_bytes, "audio/wav")},
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed uploading voice sample to Chatterbox ({chatterbox_url}): {exc}",
+        )
+
+    _chatterbox_health_cache["ts"] = 0.0
+    cb = check_chatterbox_health(chatterbox_url, force=True)
+    return {
+        "uploaded": True,
+        "filename": target_filename,
+        "duration_seconds": clip_seconds,
+        "reference_files": cb.get("reference_files", []),
+    }
 
 
 @app.post("/api/abs/scan")
@@ -1616,6 +2025,21 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   .pill.done { background: rgba(34, 197, 94, 0.15); color: #4ade80; }
   .pill.failed { background: rgba(239, 68, 68, 0.15); color: #f87171; }
   .pill.skipped_initial_backfill { background: rgba(147, 160, 184, 0.15); color: var(--muted); }
+  .pill.engine-chatterbox { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
+  .pill.engine-speaches { background: rgba(59, 130, 246, 0.16); color: #93c5fd; }
+  .tip {
+    font-size: 0.8rem;
+    color: var(--muted);
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.25);
+    border-radius: 8px;
+    padding: 9px 12px;
+    margin-bottom: 12px;
+  }
+  input[type="file"] {
+    padding: 7px 10px;
+    font-size: 0.85rem;
+  }
   .toast {
     position: fixed;
     bottom: 20px;
@@ -1668,6 +2092,13 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <datalist id="showSuggestions"></datalist>
       </div>
       <div class="field">
+        <label for="urlEngine">TTS Engine</label>
+        <select id="urlEngine" onchange="refreshVoiceSelect('url')">
+          <option value="speaches">Speaches (Kokoro — Fast)</option>
+          <option value="chatterbox">Chatterbox (Custom Voice)</option>
+        </select>
+      </div>
+      <div class="field">
         <label for="urlVoice">Voice</label>
         <select id="urlVoice"></select>
       </div>
@@ -1678,8 +2109,48 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="row">
       <button id="convertBtn" onclick="convertUrl()">Convert to Audio</button>
-      <button class="secondary" id="previewBtn" onclick="previewVoice('urlVoice', 'urlSpeed')">🔊 Test Voice</button>
+      <button class="secondary" id="previewBtn" onclick="previewVoice('urlEngine', 'urlVoice', 'urlSpeed')">🔊 Test Voice</button>
       <audio id="previewAudio" style="height:34px; display:none;" controls></audio>
+    </div>
+  </div>
+
+  <!-- Custom Voices (Chatterbox Voice Cloning) -->
+  <div class="card">
+    <div class="card-head">
+      <h2>Custom Voices (Chatterbox Cloning)</h2>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span class="item-meta" id="chatterboxEndpointLabel"></span>
+        <button class="secondary sm" onclick="refreshChatterbox()">Refresh Voices</button>
+      </div>
+    </div>
+    <div class="tip">
+      Upload a clean <strong>10–20 second</strong> single-speaker audio clip of any author (no background music).
+      Any audio/video file (<code>.wav</code>, <code>.mp3</code>, <code>.m4a</code>, <code>.ogg</code>, <code>.mp4</code>) is automatically converted to 24kHz mono WAV and saved directly into Chatterbox's <code>reference_audio</code> folder.
+    </div>
+    <div class="list" id="customVoicesList"></div>
+
+    <div style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+      <div class="grid">
+        <div class="field">
+          <label for="refVoiceName">Voice Name</label>
+          <input id="refVoiceName" placeholder="e.g. Ed Zitron" />
+        </div>
+        <div class="field">
+          <label for="refVoiceFile">Audio Sample (WAV, MP3, M4A, MP4...)</label>
+          <input id="refVoiceFile" type="file" accept="audio/*,video/mp4,.wav,.mp3,.m4a,.ogg,.flac,.webm" />
+        </div>
+        <div class="field">
+          <label for="refStartSec">Trim Start (sec, optional)</label>
+          <input id="refStartSec" type="number" step="0.5" min="0" placeholder="0" />
+        </div>
+        <div class="field">
+          <label for="refDurationSec">Trim Length (sec, optional)</label>
+          <input id="refDurationSec" type="number" step="0.5" min="3" max="60" placeholder="e.g. 15" />
+        </div>
+      </div>
+      <div class="row">
+        <button id="uploadVoiceBtn" onclick="uploadReferenceVoice()">Upload Custom Voice</button>
+      </div>
     </div>
   </div>
 
@@ -1693,7 +2164,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="list" id="feedsList"></div>
 
-    <div style="margin-top:16px; padding-top:16px; border-top:1px solid var(--border);">
+    <div id="feedFormSection" style="margin-top:16px; padding-top:16px; border-top:1px solid var(--border);">
       <div class="grid">
         <div class="field">
           <label for="feedName">Publication Name</label>
@@ -1708,13 +2179,21 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           <input id="feedAuthor" placeholder="Author name" />
         </div>
         <div class="field">
+          <label for="feedEngine">TTS Engine</label>
+          <select id="feedEngine" onchange="refreshVoiceSelect('feed')">
+            <option value="speaches">Speaches (Kokoro — Fast)</option>
+            <option value="chatterbox">Chatterbox (Custom Voice)</option>
+          </select>
+        </div>
+        <div class="field">
           <label for="feedVoice">Voice</label>
           <select id="feedVoice"></select>
         </div>
       </div>
       <div class="row">
-        <button onclick="addFeed()">Add Subscription</button>
-        <button class="secondary sm" onclick="previewVoice('feedVoice')">🔊 Test Voice</button>
+        <button id="saveFeedBtn" onclick="addFeed()">Add / Update Subscription</button>
+        <button class="secondary sm" onclick="previewVoice('feedEngine', 'feedVoice')">🔊 Test Voice</button>
+        <button class="secondary sm" onclick="clearFeedForm()">Clear</button>
       </div>
     </div>
   </div>
@@ -1736,12 +2215,16 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="grid">
       <div class="field">
-        <label for="cfgModel">TTS Model Name (use <code>kokoro</code> for kokoro-gpu)</label>
-        <input id="cfgModel" list="modelSuggestions" placeholder="kokoro" />
+        <label for="cfgModel">Speaches TTS Model Name</label>
+        <input id="cfgModel" list="modelSuggestions" placeholder="speaches-ai/Kokoro-82M-v1.0-ONNX" />
         <datalist id="modelSuggestions">
-          <option value="kokoro"></option>
           <option value="speaches-ai/Kokoro-82M-v1.0-ONNX"></option>
+          <option value="kokoro"></option>
         </datalist>
+      </div>
+      <div class="field">
+        <label for="cfgChatterboxUrl">Chatterbox Server URL</label>
+        <input id="cfgChatterboxUrl" placeholder="http://192.168.1.50:8004" />
       </div>
       <div class="field">
         <label for="cfgBitrate">MP3 Bitrate</label>
@@ -1754,6 +2237,22 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       <div class="field">
         <label for="cfgInitial">Initial Episodes per New Feed</label>
         <input id="cfgInitial" type="number" min="0" max="50" value="2" />
+      </div>
+      <div class="field">
+        <label for="cfgCbChunk">Chatterbox Chunk Size (chars)</label>
+        <input id="cfgCbChunk" type="number" min="120" max="800" step="10" value="280" />
+      </div>
+      <div class="field">
+        <label for="cfgCbExag">Chatterbox Exaggeration (0.0 – 2.0)</label>
+        <input id="cfgCbExag" type="number" min="0" max="2" step="0.05" value="0.5" />
+      </div>
+      <div class="field">
+        <label for="cfgCbCfg">Chatterbox CFG Weight (0.0 – 1.5)</label>
+        <input id="cfgCbCfg" type="number" min="0" max="1.5" step="0.05" value="0.5" />
+      </div>
+      <div class="field">
+        <label for="cfgCbTemp">Chatterbox Temperature (0.05 – 2.0)</label>
+        <input id="cfgCbTemp" type="number" min="0.05" max="2" step="0.05" value="0.8" />
       </div>
     </div>
     <div class="row">
@@ -1768,13 +2267,14 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 let state = null;
 let voicesPopulated = false;
 let settingsPopulated = false;
+let lastCbVoicesSig = "";
 
 function showToast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.style.display = "block";
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 3500);
+  window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 4000);
 }
 
 function esc(s) {
@@ -1783,14 +2283,63 @@ function esc(s) {
   }[c]));
 }
 
-function populateVoices(voices, defaultVoice) {
-  if (voicesPopulated) return;
-  voicesPopulated = true;
-  for (const id of ["urlVoice", "feedVoice"]) {
-    const sel = document.getElementById(id);
-    sel.innerHTML = voices.map(v =>
-      `<option value="${esc(v.id)}" ${v.id === defaultVoice ? "selected" : ""}>${esc(v.label)}</option>`
+function parseVoiceValue(engine, rawVal) {
+  if (engine !== "chatterbox") {
+    return { voice: rawVal || "af_heart", chatterbox_voice_mode: null };
+  }
+  if (!rawVal) return { voice: "", chatterbox_voice_mode: "clone" };
+  const sep = rawVal.indexOf("|");
+  if (sep === -1) return { voice: rawVal, chatterbox_voice_mode: "clone" };
+  return {
+    chatterbox_voice_mode: rawVal.slice(0, sep),
+    voice: rawVal.slice(sep + 1),
+  };
+}
+
+function refreshVoiceSelect(prefix, preferredVal) {
+  if (!state) return;
+  const engine = document.getElementById(prefix + "Engine").value;
+  const sel = document.getElementById(prefix + "Voice");
+  const currentVal = preferredVal !== undefined ? preferredVal : sel.value;
+
+  if (engine === "chatterbox") {
+    const cb = state.chatterbox_voices || { reference_files: [], predefined_voices: [] };
+    const refs = cb.reference_files || [];
+    const pres = cb.predefined_voices || [];
+    let html = "";
+    if (refs.length) {
+      html += `<optgroup label="Custom Cloned Voices">` +
+        refs.map(v => `<option value="clone|${esc(v.id)}">${esc(v.label)} (${esc(v.id)})</option>`).join("") +
+        `</optgroup>`;
+    }
+    if (pres.length) {
+      html += `<optgroup label="Chatterbox Built-in Voices">` +
+        pres.map(v => `<option value="predefined|${esc(v.id)}">${esc(v.label)}</option>`).join("") +
+        `</optgroup>`;
+    }
+    if (!html) {
+      const cbHealth = state.health && state.health.chatterbox;
+      const msg = (cbHealth && !cbHealth.configured)
+        ? "Set Chatterbox URL in Settings first"
+        : (cbHealth && !cbHealth.ok)
+          ? "Chatterbox offline — start container & click Refresh"
+          : "No voices yet — upload a sample below";
+      html = `<option value="">${esc(msg)}</option>`;
+    }
+    sel.innerHTML = html;
+    if (currentVal && [...sel.options].some(o => o.value === currentVal)) {
+      sel.value = currentVal;
+    }
+  } else {
+    const defaultVoice = state.defaults.voice || "af_heart";
+    sel.innerHTML = (state.voices || []).map(v =>
+      `<option value="${esc(v.id)}">${esc(v.label)}</option>`
     ).join("");
+    if (currentVal && [...sel.options].some(o => o.value === currentVal)) {
+      sel.value = currentVal;
+    } else if ([...sel.options].some(o => o.value === defaultVoice)) {
+      sel.value = defaultVoice;
+    }
   }
 }
 
@@ -1806,30 +2355,83 @@ async function fetchState() {
 
 function render() {
   if (!state) return;
-  populateVoices(state.voices, state.defaults.voice || "af_heart");
+
+  const cbVoicesSig = JSON.stringify(state.chatterbox_voices || {}) + "|" + (state.health?.chatterbox?.ok);
+  if (!voicesPopulated) {
+    voicesPopulated = true;
+    lastCbVoicesSig = cbVoicesSig;
+    refreshVoiceSelect("url", state.defaults.voice || "af_heart");
+    refreshVoiceSelect("feed", state.defaults.voice || "af_heart");
+  } else if (cbVoicesSig !== lastCbVoicesSig) {
+    lastCbVoicesSig = cbVoicesSig;
+    if (document.getElementById("urlEngine").value === "chatterbox") refreshVoiceSelect("url");
+    if (document.getElementById("feedEngine").value === "chatterbox") refreshVoiceSelect("feed");
+  }
 
   // Status badges
   const sp = state.health.speaches;
-  let spDot = "err", spText = "TTS Unreachable";
-  if (sp.ok && sp.model_loaded) { spDot = "ok"; spText = `TTS Ready (${sp.expected_model})`; }
-  else if (sp.ok) { spDot = "warn"; spText = `TTS Connected (model "${sp.expected_model}" not listed)`; }
+  let spDot = "err", spText = "Speaches Unreachable";
+  if (sp.ok && sp.model_loaded) { spDot = "ok"; spText = `Speaches Ready`; }
+  else if (sp.ok) { spDot = "warn"; spText = `Speaches Connected (model missing)`; }
+
+  const cb = state.health.chatterbox || {};
+  let cbDot = "warn", cbText = "Chatterbox Not Set";
+  if (cb.configured && cb.ok) {
+    cbDot = "ok";
+    const n = (cb.reference_files || []).length;
+    cbText = `Chatterbox Ready (${n} custom ${n === 1 ? "voice" : "voices"})`;
+  } else if (cb.configured) {
+    cbDot = "err";
+    cbText = "Chatterbox Offline";
+  }
 
   document.getElementById("ttsEndpointLabel").textContent = sp.url || "";
+  document.getElementById("chatterboxEndpointLabel").textContent = cb.url || "Not configured";
   if (!settingsPopulated) {
     settingsPopulated = true;
-    document.getElementById("cfgModel").value = state.defaults.model || "kokoro";
+    document.getElementById("cfgModel").value = state.defaults.model || "speaches-ai/Kokoro-82M-v1.0-ONNX";
+    document.getElementById("cfgChatterboxUrl").value = state.defaults.chatterbox_url || "";
     document.getElementById("cfgBitrate").value = state.defaults.audio_bitrate || "96k";
     document.getElementById("cfgInitial").value = state.defaults.max_initial_episodes ?? 2;
+    document.getElementById("cfgCbChunk").value = state.defaults.chatterbox_chunk_chars ?? 280;
+    document.getElementById("cfgCbExag").value = state.defaults.chatterbox_exaggeration ?? 0.5;
+    document.getElementById("cfgCbCfg").value = state.defaults.chatterbox_cfg_weight ?? 0.5;
+    document.getElementById("cfgCbTemp").value = state.defaults.chatterbox_temperature ?? 0.8;
   }
 
   const absBadge = state.health.audiobookshelf_configured
     ? `<span class="badge"><span class="dot ok"></span>ABS Auto-Scan On <button class="secondary sm" style="padding:2px 7px;margin-left:4px;" onclick="scanAbs()">Scan</button></span>`
-    : `<span class="badge"><span class="dot ok"></span>ABS Folder Watcher Mode</span>`;
+    : `<span class="badge"><span class="dot ok"></span>ABS Folder Watcher</span>`;
 
   document.getElementById("statusBadges").innerHTML = `
-    <span class="badge" title="${esc(sp.error || sp.url)}"><span class="dot ${spDot}"></span>${esc(spText)}</span>
+    <span class="badge" title="${esc(sp.error || (sp.url + ' — ' + sp.expected_model))}"><span class="dot ${spDot}"></span>${esc(spText)}</span>
+    <span class="badge" title="${esc(cb.error || cb.url || 'Set CHATTERBOX_URL')}"><span class="dot ${cbDot}"></span>${esc(cbText)}</span>
     ${absBadge}
   `;
+
+  // Custom Voices List (Chatterbox)
+  const cvEl = document.getElementById("customVoicesList");
+  const refs = (state.chatterbox_voices && state.chatterbox_voices.reference_files) || [];
+  if (!cb.configured) {
+    cvEl.innerHTML = `<div class="empty">Set your Chatterbox URL (e.g. <code>http://192.168.1.50:8004</code>) in TTS Settings or <code>docker-compose.yml</code> to enable custom voice cloning.</div>`;
+  } else if (!cb.ok) {
+    cvEl.innerHTML = `<div class="empty">Cannot reach Chatterbox at <code>${esc(cb.url)}</code>. Make sure your <strong>chatterbox-tts</strong> container is started on Unraid, then click <strong>Refresh Voices</strong>.</div>`;
+  } else if (!refs.length) {
+    cvEl.innerHTML = `<div class="empty">Chatterbox is connected! No custom voice samples uploaded yet — add one below.</div>`;
+  } else {
+    cvEl.innerHTML = refs.map(v => `
+      <div class="item">
+        <div class="item-info">
+          <div class="item-title">${esc(v.label)}</div>
+          <div class="item-meta">reference_audio/${esc(v.id)}</div>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button class="secondary sm" data-vid="${esc(v.id)}" onclick="previewDirectChatterbox(this.dataset.vid, 'clone')">🔊 Test Clone</button>
+          <button class="secondary sm" data-vid="${esc(v.id)}" onclick="useVoiceForUrl(this.dataset.vid, 'clone')">Use for Link</button>
+        </div>
+      </div>
+    `).join("");
+  }
 
   // Show suggestions datalist
   const shows = new Set(["Saved Articles"]);
@@ -1867,21 +2469,31 @@ function render() {
   if (!state.feeds.length) {
     feedsEl.innerHTML = `<div class="empty">No RSS feeds configured yet. Add one below!</div>`;
   } else {
-    feedsEl.innerHTML = state.feeds.map((f, idx) => `
+    feedsEl.innerHTML = state.feeds.map((f, idx) => {
+      const eng = (f.tts_engine || state.defaults.tts_engine || "speaches").toLowerCase();
+      const engPill = eng === "chatterbox"
+        ? `<span class="pill engine-chatterbox">Chatterbox${f.chatterbox_voice_mode === "predefined" ? "" : " Clone"}</span>`
+        : `<span class="pill engine-speaches">Speaches</span>`;
+      return `
       <div class="item">
         <div class="item-info">
-          <div class="item-title">${esc(f.name)}</div>
+          <div class="item-title" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span>${esc(f.name)}</span>
+            ${engPill}
+          </div>
           <div class="item-meta">
             ${esc(f.url)} • Voice: <strong>${esc(f.voice || state.defaults.voice)}</strong>
             ${f.author ? ` • Author: ${esc(f.author)}` : ""}
           </div>
         </div>
-        <div style="display:flex; gap:6px;">
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="secondary sm" onclick="editFeed(${idx})">Edit Voice</button>
           <button class="secondary sm" onclick="pollFeed(${idx})">Check Now</button>
           <button class="danger" onclick="deleteFeed(${idx})">Remove</button>
         </div>
       </div>
-    `).join("");
+    `;
+    }).join("");
   }
 
   // Poll info
@@ -1916,11 +2528,46 @@ function render() {
   }
 }
 
+function useVoiceForUrl(voiceId, mode) {
+  document.getElementById("urlEngine").value = "chatterbox";
+  refreshVoiceSelect("url", `${mode}|${voiceId}`);
+  document.getElementById("urlInput").focus();
+  showToast(`Selected "${voiceId}" for link conversion`);
+}
+
+function editFeed(idx) {
+  const f = state && state.feeds && state.feeds[idx];
+  if (!f) return;
+  document.getElementById("feedName").value = f.name || "";
+  document.getElementById("feedUrl").value = f.url || "";
+  document.getElementById("feedAuthor").value = f.author || "";
+  const eng = (f.tts_engine || "speaches").toLowerCase();
+  document.getElementById("feedEngine").value = eng;
+  const pref = eng === "chatterbox"
+    ? `${f.chatterbox_voice_mode || "clone"}|${f.voice || ""}`
+    : (f.voice || state.defaults.voice || "af_heart");
+  refreshVoiceSelect("feed", pref);
+  document.getElementById("feedFormSection").scrollIntoView({ behavior: "smooth", block: "center" });
+  showToast(`Editing "${f.name}" — pick a voice and click Add / Update Subscription`);
+}
+
+function clearFeedForm() {
+  document.getElementById("feedName").value = "";
+  document.getElementById("feedUrl").value = "";
+  document.getElementById("feedAuthor").value = "";
+  document.getElementById("feedEngine").value = "speaches";
+  refreshVoiceSelect("feed");
+}
+
 async function convertUrl() {
   const url = document.getElementById("urlInput").value.trim();
   if (!url) return showToast("Paste an article URL first.");
   const show_name = document.getElementById("showInput").value.trim() || "Saved Articles";
-  const voice = document.getElementById("urlVoice").value;
+  const tts_engine = document.getElementById("urlEngine").value;
+  const parsed = parseVoiceValue(tts_engine, document.getElementById("urlVoice").value);
+  if (tts_engine === "chatterbox" && !parsed.voice) {
+    return showToast("Upload or select a Chatterbox voice first.");
+  }
   const speed = parseFloat(document.getElementById("urlSpeed").value) || 1.0;
 
   const btn = document.getElementById("convertBtn");
@@ -1929,7 +2576,15 @@ async function convertUrl() {
     const res = await fetch("/api/convert", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({url, show_name, voice, speed, force: true})
+      body: JSON.stringify({
+        url,
+        show_name,
+        tts_engine,
+        voice: parsed.voice,
+        chatterbox_voice_mode: parsed.chatterbox_voice_mode,
+        speed,
+        force: true
+      })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Failed to queue URL");
@@ -1947,20 +2602,29 @@ async function addFeed() {
   const name = document.getElementById("feedName").value.trim();
   const url = document.getElementById("feedUrl").value.trim();
   const author = document.getElementById("feedAuthor").value.trim();
-  const voice = document.getElementById("feedVoice").value;
+  const tts_engine = document.getElementById("feedEngine").value;
+  const parsed = parseVoiceValue(tts_engine, document.getElementById("feedVoice").value);
   if (!url) return showToast("Enter a Substack or RSS URL.");
+  if (tts_engine === "chatterbox" && !parsed.voice) {
+    return showToast("Upload or select a Chatterbox voice first.");
+  }
 
   const res = await fetch("/api/feeds", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({name: name || url, url, author: author || null, voice})
+    body: JSON.stringify({
+      name: name || url,
+      url,
+      author: author || null,
+      tts_engine,
+      voice: parsed.voice,
+      chatterbox_voice_mode: parsed.chatterbox_voice_mode
+    })
   });
   const data = await res.json();
-  if (!res.ok) return showToast("Error: " + (data.detail || "Could not add feed"));
-  document.getElementById("feedName").value = "";
-  document.getElementById("feedUrl").value = "";
-  document.getElementById("feedAuthor").value = "";
-  showToast(`Added "${data.feed.name}"`);
+  if (!res.ok) return showToast("Error: " + (data.detail || "Could not save feed"));
+  clearFeedForm();
+  showToast(`Saved "${data.feed.name}"`);
   fetchState();
 }
 
@@ -1992,15 +2656,19 @@ async function reconvert(guid) {
   fetchState();
 }
 
-async function previewVoice(selectId, speedId) {
-  const voice = document.getElementById(selectId).value;
-  const speed = speedId ? (parseFloat(document.getElementById(speedId).value) || 1.0) : 1.0;
-  showToast(`Generating sample with ${voice}...`);
+async function runVoicePreview(tts_engine, voice, chatterbox_voice_mode, speed) {
+  if (!voice) return showToast("Select a voice first.");
+  showToast(`Generating sample (${tts_engine === "chatterbox" ? "Chatterbox — may take a few seconds" : voice})...`);
   try {
     const res = await fetch("/api/preview-voice", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({voice, speed})
+      body: JSON.stringify({
+        tts_engine,
+        voice,
+        chatterbox_voice_mode: chatterbox_voice_mode || "clone",
+        speed: speed || 1.0
+      })
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
@@ -2010,9 +2678,75 @@ async function previewVoice(selectId, speedId) {
     const audio = document.getElementById("previewAudio");
     audio.src = URL.createObjectURL(blob);
     audio.style.display = "inline-block";
-    audio.play();
+    audio.play().catch(() => {
+      showToast("Sample ready — tap Play on the audio player at the top!");
+    });
   } catch (e) {
     showToast("Error: " + e.message);
+  }
+}
+
+async function previewVoice(engineId, selectId, speedId) {
+  const engine = document.getElementById(engineId).value;
+  const parsed = parseVoiceValue(engine, document.getElementById(selectId).value);
+  const speed = speedId ? (parseFloat(document.getElementById(speedId).value) || 1.0) : 1.0;
+  await runVoicePreview(engine, parsed.voice, parsed.chatterbox_voice_mode, speed);
+}
+
+async function previewDirectChatterbox(voiceId, mode) {
+  await runVoicePreview("chatterbox", voiceId, mode, 1.0);
+}
+
+async function uploadReferenceVoice() {
+  const fileInput = document.getElementById("refVoiceFile");
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return showToast("Choose an audio file to upload first.");
+  const voiceName = document.getElementById("refVoiceName").value.trim();
+  const startSec = document.getElementById("refStartSec").value.trim();
+  const durationSec = document.getElementById("refDurationSec").value.trim();
+
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("voice_name", voiceName);
+  if (startSec !== "") fd.append("start_sec", startSec);
+  if (durationSec !== "") fd.append("duration_sec", durationSec);
+
+  const btn = document.getElementById("uploadVoiceBtn");
+  btn.disabled = true;
+  showToast("Converting & uploading voice clip to Chatterbox...");
+  try {
+    const res = await fetch("/api/chatterbox/upload-reference", {
+      method: "POST",
+      body: fd
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Upload failed");
+    fileInput.value = "";
+    document.getElementById("refVoiceName").value = "";
+    document.getElementById("refStartSec").value = "";
+    document.getElementById("refDurationSec").value = "";
+    showToast(`Uploaded "${data.filename}" (${data.duration_seconds}s) to Chatterbox!`);
+    await fetchState();
+    document.getElementById("urlEngine").value = "chatterbox";
+    refreshVoiceSelect("url", `clone|${data.filename}`);
+  } catch (e) {
+    showToast("Error: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function refreshChatterbox() {
+  showToast("Checking Chatterbox server...");
+  const res = await fetch("/api/chatterbox/refresh", {method: "POST"});
+  if (!res.ok) return showToast("Refresh failed");
+  const data = await res.json();
+  await fetchState();
+  if (data.chatterbox && data.chatterbox.ok) {
+    const n = (data.chatterbox.reference_files || []).length;
+    showToast(`Chatterbox ready (${n} custom ${n === 1 ? "voice" : "voices"})`);
+  } else {
+    showToast("Chatterbox offline — make sure the container is running");
   }
 }
 
@@ -2023,14 +2757,34 @@ async function scanAbs() {
 
 async function saveSettings() {
   const model = document.getElementById("cfgModel").value.trim();
+  const chatterbox_url = document.getElementById("cfgChatterboxUrl").value.trim();
   const audio_bitrate = document.getElementById("cfgBitrate").value;
   const max_initial_episodes = parseInt(document.getElementById("cfgInitial").value, 10);
+  const chatterbox_chunk_chars = parseInt(document.getElementById("cfgCbChunk").value, 10);
+  const chatterbox_exaggeration = parseFloat(document.getElementById("cfgCbExag").value);
+  const chatterbox_cfg_weight = parseFloat(document.getElementById("cfgCbCfg").value);
+  const chatterbox_temperature = parseFloat(document.getElementById("cfgCbTemp").value);
+
+  const payload = {
+    model,
+    chatterbox_url,
+    audio_bitrate,
+    max_initial_episodes,
+    chatterbox_chunk_chars,
+    chatterbox_exaggeration,
+    chatterbox_cfg_weight,
+    chatterbox_temperature
+  };
+
   const res = await fetch("/api/defaults", {
     method: "PUT",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({model, audio_bitrate, max_initial_episodes})
+    body: JSON.stringify(payload)
   });
-  if (!res.ok) return showToast("Failed to save settings");
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast("Error: " + (err.detail || "Failed to save settings"));
+  }
   showToast("Settings saved!");
   fetchState();
 }
@@ -2053,6 +2807,8 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
     parser.add_argument("--url", help="Convert a single article URL immediately and exit")
     parser.add_argument("--show", default="Saved Articles", help="Show folder name for --url")
+    parser.add_argument("--engine", choices=["speaches", "chatterbox"], help="TTS engine for --url")
+    parser.add_argument("--voice", help="Voice ID or Chatterbox reference filename for --url")
     parser.add_argument("--force", action="store_true", help="Re-render even if already processed (--url)")
     parser.add_argument("--no-web", action="store_true", help="Run headless polling daemon without Web UI")
     args = parser.parse_args()
@@ -2061,7 +2817,14 @@ def main() -> int:
 
     if args.url:
         defaults, _ = load_config()
-        generated = process_single_url(args.url, defaults, show_name=args.show, force=args.force)
+        generated = process_single_url(
+            args.url,
+            defaults,
+            show_name=args.show,
+            tts_engine=args.engine,
+            voice=args.voice,
+            force=args.force,
+        )
         if generated:
             trigger_audiobookshelf_scan()
         return 0
@@ -2072,8 +2835,9 @@ def main() -> int:
 
     if args.no_web:
         log.info(
-            "Starting headless Article-to-Audio daemon (Speaches=%s, poll every %d min)",
+            "Starting headless Article-to-Audio daemon (Speaches=%s, Chatterbox=%s, poll every %d min)",
             SPEACHES_URL,
+            CHATTERBOX_URL or "not set",
             POLL_INTERVAL_MINUTES,
         )
         while True:
@@ -2084,9 +2848,10 @@ def main() -> int:
             time.sleep(POLL_INTERVAL_MINUTES * 60)
 
     log.info(
-        "Starting Article-to-Audio Web UI on port %d (Speaches=%s, poll every %d min)",
+        "Starting Article-to-Audio Web UI on port %d (Speaches=%s, Chatterbox=%s, poll every %d min)",
         WEB_PORT,
         SPEACHES_URL,
+        CHATTERBOX_URL or "not set",
         POLL_INTERVAL_MINUTES,
     )
     worker.start()

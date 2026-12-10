@@ -1,9 +1,12 @@
-# Article-to-Audio for Unraid + Speaches + Audiobookshelf
+# Article-to-Audio for Unraid + Speaches + Chatterbox + Audiobookshelf
 
-Automatically converts free Substack newsletters and blogs (including **Where's Your Ed At**) into word-for-word spoken MP3 podcast episodes using your existing **Speaches** TTS container, then drops them straight into **Audiobookshelf** for listening on iOS over **Tailscale**.
+Automatically converts free Substack newsletters and blogs (including **Where's Your Ed At**) into word-for-word spoken MP3 podcast episodes using your existing **Speaches** (Kokoro — fast preset voices) and/or **Chatterbox TTS** (zero-shot custom voice cloning) containers, then drops them straight into **Audiobookshelf** for listening on iOS over **Tailscale**.
 
 ## What It Does
-- **Built-in Web UI (port `8090`)**: Paste any Substack/blog URL to convert on demand, add/remove RSS subscriptions, pick Kokoro voices per publication, preview voices in your browser, and watch live chunk-by-chunk conversion progress (works on iPhone over Tailscale too).
+- **Built-in Web UI (port `8090`)**: Paste any Substack/blog URL to convert on demand, add/edit/remove RSS subscriptions, choose **Speaches** or **Chatterbox (Custom Voice)** per publication or per link, upload 10–20s author voice samples directly from your browser, preview voices, and watch live chunk-by-chunk conversion progress (works on iPhone over Tailscale too).
+- **Dual TTS Engines**:
+  - **Speaches (`Kokoro-82M`)**: Blazing fast GPU narration with built-in voices.
+  - **Chatterbox TTS Server (`port 8004`)**: Zero-shot voice cloning from any 10–20 second audio clip (auto-converted to clean 24kHz mono WAV via `ffmpeg` and uploaded directly to Chatterbox's `reference_audio/` folder), with automatic Chatterbox-friendly chunk sizes (~280 chars).
 - Polls RSS feeds on a schedule (Substack `/feed`, Ghost `/rss/`, or standard RSS/Atom).
 - Extracts the **full word-for-word article** (with automatic webpage fallback if a feed only includes a short teaser).
 - Cleans boilerplate ("Subscribe now", raw URLs, `[1]` footnote brackets) so long 30–50 minute pieces sound natural.
@@ -54,8 +57,17 @@ GitHub Actions automatically builds and publishes the container image to **`ghcr
 2. In Unraid WebUI, go to **Docker → Compose → Add New Stack**, name it `article-to-audio`, and click **Edit Stack → Compose File**.
 3. Paste the contents of `docker-compose.yml` and adjust:
    - `SPEACHES_URL` → your Unraid LAN IP + Speaches port (e.g. `http://192.168.1.50:8000`)
+   - `CHATTERBOX_URL` → your Unraid LAN IP + Chatterbox port (e.g. `http://192.168.1.50:8004`)
    - `/mnt/user/data/media/articles:/podcasts` → already set to match your Audiobookshelf Articles folder
    - *(Optional)* Uncomment `ABS_URL`, `ABS_API_TOKEN`, and `ABS_LIBRARY_ID` for instant Audiobookshelf library scans.
+
+### Using Custom Cloned Voices (Chatterbox TTS)
+1. Start your **`chatterbox-tts`** container on Unraid (listening on port `8004`).
+2. Add `- CHATTERBOX_URL=http://<YOUR_UNRAID_IP>:8004` to `article-to-audio`'s `docker-compose.yml` (or set it in the Web UI under **TTS Settings**).
+3. In the Web UI (`http://<YOUR_UNRAID_IP>:8090`), open **Custom Voices (Chatterbox Cloning)**:
+   - Upload any clean **10–20 second** audio clip of an author (`.wav`, `.mp3`, `.m4a`, `.mp4`, etc.) — optional Start/Length trim fields are built right in!
+   - Click **🔊 Test Clone** to hear a sample immediately.
+   - Select **Chatterbox (Custom Voice)** when pasting a link, or click **Edit Voice** on any existing RSS subscription to assign a cloned voice to that author.
 4. Click **Compose Up**.
    - On first start, the container automatically fixes `PUID=99`/`PGID=100` permissions and creates starter `feeds.yaml` and `urls.txt` in `/mnt/user/appdata/article-to-audio/config/`.
 5. Open the **Web UI** at **`http://<YOUR_UNRAID_IP>:8090`** (also reachable from your iPhone over Tailscale):
