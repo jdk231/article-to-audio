@@ -51,9 +51,7 @@ curl http://<UNRAID_IP>:8000/v1/audio/speech \
 
 GitHub Actions automatically builds and publishes the container image to **`ghcr.io/jdk231/article-to-audio:latest`** on every push to `main`.
 
-1. **Private GHCR auth (one-time):** Because this repository is private, Unraid needs permission to pull the image. Choose either:
-   - **Keep image private:** Run `docker login ghcr.io -u jdk231` once in Unraid's web terminal using a GitHub Personal Access Token (classic) with `read:packages` scope.
-   - **OR make just the package public:** In GitHub → your `article-to-audio` package → **Package settings → Change visibility → Public** (the image contains no secrets or personal feeds; your feeds live only on Unraid). Then no `docker login` is needed.
+1. **GHCR image pull:** If the GHCR package is **Public**, no `docker login` is required. If you keep the package **Private**, run `docker login ghcr.io -u jdk231` once in Unraid's web terminal using a GitHub Personal Access Token (classic) with `read:packages` scope. (The container image contains no secrets or personal feeds; your feeds live only on Unraid.)
 2. In Unraid WebUI, go to **Docker → Compose → Add New Stack**, name it `article-to-audio`, and click **Edit Stack → Compose File**.
 3. Paste the contents of `docker-compose.yml` and adjust:
    - `SPEACHES_URL` → your Unraid LAN IP + Speaches port (e.g. `http://192.168.1.50:8000`)
@@ -108,3 +106,9 @@ To update later in Compose Manager, just click **Update Stack**.
   ```bash
   docker exec -it article-to-audio --url "https://www.wheresyoured.at/some-older-post/" --show "Where's Your Ed At"
   ```
+
+---
+
+## Security Note
+
+The built-in Web UI (`:8090`) has no built-in authentication and is designed strictly for trusted local LAN and private Tailscale networks — **do not expose port `8090` directly to the public internet.**
